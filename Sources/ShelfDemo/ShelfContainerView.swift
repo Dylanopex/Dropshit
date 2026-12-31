@@ -6,31 +6,57 @@ import SwiftUI
 
 private struct ProgressOverlay: View {
     let progress: Double?
+    var compact: Bool = false
     let onCancel: () -> Void
 
     var body: some View {
         if let progress {
-            ZStack {
-                Color.black.opacity(0.45)
-                    .allowsHitTesting(false)
-                VStack(spacing: 6) {
-                    ProgressView(value: progress, total: 1.0)
-                        .progressViewStyle(.linear)
-                        .frame(width: 76)
-                        .tint(.white)
-                    Button {
-                        onCancel()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 14))
-                            .foregroundStyle(.white)
+            if compact {
+                HStack {
+                    Spacer(minLength: 0)
+                    HStack(spacing: 6) {
+                        ProgressView(value: progress, total: 1.0)
+                            .progressViewStyle(.linear)
+                            .frame(width: 56)
+                            .tint(.white)
+                        Button {
+                            onCancel()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.black.opacity(0.65)))
+                    .padding(.trailing, 6)
                 }
-                .padding(8)
+                .transition(.opacity)
+            } else {
+                ZStack {
+                    Color.black.opacity(0.45)
+                        .allowsHitTesting(false)
+                    VStack(spacing: 6) {
+                        ProgressView(value: progress, total: 1.0)
+                            .progressViewStyle(.linear)
+                            .frame(width: 76)
+                            .tint(.white)
+                        Button {
+                            onCancel()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(8)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .transition(.opacity)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .transition(.opacity)
         }
     }
 }
@@ -134,14 +160,27 @@ struct ShelfContainerView: View {
         // Empty-but-expanded is a dead-end UX (nothing to do, nothing to
         // show), so fall back to collapsed and let that view handle the
         // empty case.
-        .onChange(of: items.count) { newCount in
+        .onChange(of: items.count) { _, newCount in
             if newCount == 0, isExpanded {
                 toggle(to: false)
             }
             if newCount > 0 { hasEverHadItems = true }
+            let liveIDs = Set(items.map(\.id))
+            selection.formIntersection(liveIDs)
+            manager.selectedItemIDs[shelfID] = selection
         }
-        .onChange(of: dropTargeted) { newValue in
+        .onChange(of: selection) { _, newSelection in
+            manager.selectedItemIDs[shelfID] = newSelection
+        }
+        .onChange(of: dropTargeted) { _, newValue in
             manager.setDropTargeted(shelfID: shelfID, newValue)
+        }
+        .onReceive(manager.removeSelectionRequested) { id in
+            guard id == shelfID, !selection.isEmpty else { return }
+            for itemID in selection {
+                manager.removeItem(id: itemID, from: shelfID)
+            }
+            selection.removeAll()
         }
         .onAppear {
             if !items.isEmpty { hasEverHadItems = true }
@@ -434,6 +473,20 @@ private struct ExpandedShelfView: View {
             pb.clearContents()
             pb.writeObjects(objects)
         }
+        .onReceive(manager.escapeRequested) { id in
+            guard id == shelfID else { return }
+            if inFolder {
+                if !folderSelection.isEmpty {
+                    folderSelection.removeAll()
+                } else {
+                    popFolder()
+                }
+            } else if !selection.isEmpty {
+                selection.removeAll()
+            } else {
+                onCollapse()
+            }
+        }
     }
 
     private var header: some View {
@@ -577,7 +630,7 @@ private struct ExpandedShelfView: View {
     private func enterFolder(_ url: URL) {
         guard folderStack.last != url else { return }
         navDirection = .forward
-        loadFolderIfNeeded(url)
+        refreshFolder(url)
         withAnimation(.spring(response: 0.42, dampingFraction: 0.85)) {
             folderStack.append(url)
             selection.removeAll()
@@ -606,8 +659,10 @@ private struct ExpandedShelfView: View {
         }
     }
 
-    private func loadFolderIfNeeded(_ url: URL) {
-        if folderContents[url] != nil || loadingFolders.contains(url) { return }
+    /// Always refreshes directory contents in the background while keeping
+    /// any previously cached entries visible until the fresh list arrives.
+    private func refreshFolder(_ url: URL) {
+        if loadingFolders.contains(url) { return }
         loadingFolders.insert(url)
         Task.detached(priority: .userInitiated) {
             let entries = readDirectory(url: url)
@@ -1295,14 +1350,13 @@ private struct SelectAllButton: View {
             .foregroundStyle(Color.white.opacity(enabled ? 0.92 : 0.4))
             .padding(.horizontal, 14)
             .frame(height: 32)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(hovering && enabled ? 0.16 : 0.09))
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
-            )
+            .modifier(GlassChromeModifier(
+                shape: Capsule(style: .continuous),
+                hovering: hovering,
+                enabled: enabled,
+                fillOpacity: 0.09,
+                hoverFillOpacity: 0.16
+            ))
             .scaleEffect(hovering && enabled ? 1.03 : 1.0)
         }
         .buttonStyle(.plain)
@@ -1374,6 +1428,13 @@ private struct DocumentGridItem: View {
                     provider: selectedURLsProvider,
                     onStart: onDragStart,
                     onEnd: onDragEnd,
+                    onDragCompleted: { operation in
+                        if operation.contains(.move) {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                manager.pruneMissingFilesInBackground()
+                            }
+                        }
+                    },
                     menuBuilder: contextMenuBuilder,
                     onClick: onClick,
                     onDoubleClick: {
@@ -1640,6 +1701,13 @@ private struct DocumentListItem: View {
                 provider: selectedURLsProvider,
                 onStart: onDragStart,
                 onEnd: onDragEnd,
+                onDragCompleted: { operation in
+                    if operation.contains(.move) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            manager.pruneMissingFilesInBackground()
+                        }
+                    }
+                },
                 menuBuilder: contextMenuBuilder,
                 onClick: onClick,
                 onDoubleClick: {
@@ -1672,6 +1740,7 @@ private struct DocumentListItem: View {
             ProgressOverlay(
                 progress: ocrService.progress[item.id]
                     ?? conversionService.progress[item.id],
+                compact: true,
                 onCancel: {
                     ocrService.cancel(itemID: item.id)
                     conversionService.cancel(itemID: item.id)
@@ -1771,14 +1840,13 @@ private struct RevealInFinderButton: View {
             .foregroundStyle(Color.white.opacity(enabled ? 0.92 : 0.4))
             .padding(.horizontal, 14)
             .frame(height: 32)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(hovering && enabled ? 0.16 : 0.09))
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
-            )
+            .modifier(GlassChromeModifier(
+                shape: Capsule(style: .continuous),
+                hovering: hovering,
+                enabled: enabled,
+                fillOpacity: 0.09,
+                hoverFillOpacity: 0.16
+            ))
             .scaleEffect(hovering && enabled ? 1.03 : 1.0)
         }
         .buttonStyle(.plain)

@@ -1,16 +1,18 @@
-import XCTest
+import Foundation
+import Testing
 @testable import ShelfDemo
 
-final class ZipArchiverTests: XCTestCase {
-    private var dir: URL!
+@Suite("ZipArchiver Tests")
+final class ZipArchiverTests {
+    private let dir: URL
 
-    override func setUpWithError() throws {
+    init() throws {
         dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ZipArchiverTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
-    override func tearDownWithError() throws {
+    deinit {
         try? FileManager.default.removeItem(at: dir)
     }
 
@@ -35,34 +37,32 @@ final class ZipArchiverTests: XCTestCase {
         return String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init).sorted()
     }
 
-    func test_names_starting_with_dash_and_duplicates() throws {
+    @Test func namesStartingWithDashAndDuplicates() throws {
         let sources = [
             try makeFile("-T.txt"), try makeFile("one/a.txt"), try makeFile("two/a.txt"),
         ]
         let output = dir.appendingPathComponent("out.zip")
         try ZipArchiver.archive(sources, to: output)
-        XCTAssertEqual(try entries(in: output), ["-T.txt", "a (1).txt", "a.txt"])
+        #expect(try entries(in: output) == ["-T.txt", "a (1).txt", "a.txt"])
     }
 
-    /// zip's per-file log used to fill an undrained pipe and hang forever.
-    func test_many_files_do_not_hang() throws {
+    @Test func manyFilesDoNotHang() throws {
         let folder = dir.appendingPathComponent("many")
         let padding = String(repeating: "x", count: 100)
         for i in 0..<1000 { _ = try makeFile("many/\(padding)-\(i)") }
         let output = dir.appendingPathComponent("out.zip")
         try ZipArchiver.archive([folder], to: output)
-        XCTAssertEqual(try entries(in: output).count, 1001)
+        #expect(try entries(in: output).count == 1001)
     }
 
-    func test_archive_can_replace_one_of_its_sources() throws {
+    @Test func archiveCanReplaceOneOfItsSources() throws {
         let first = dir.appendingPathComponent("out.zip")
         try ZipArchiver.archive([try makeFile("a.txt")], to: first)
         try ZipArchiver.archive([first, try makeFile("b.txt")], to: first)
-        XCTAssertEqual(try entries(in: first), ["b.txt", "out.zip"])
+        #expect(try entries(in: first) == ["b.txt", "out.zip"])
     }
 
-    /// A relative link stops resolving once it is staged somewhere else.
-    func test_relative_symlinks_with_the_same_name() throws {
+    @Test func relativeSymlinksWithSameName() throws {
         var links: [URL] = []
         for folder in ["one", "two"] {
             _ = try makeFile("\(folder)/real.txt")
@@ -74,6 +74,6 @@ final class ZipArchiverTests: XCTestCase {
         }
         let output = dir.appendingPathComponent("out.zip")
         try ZipArchiver.archive(links, to: output)
-        XCTAssertEqual(try entries(in: output), ["link (1).txt", "link.txt"])
+        #expect(try entries(in: output) == ["link (1).txt", "link.txt"])
     }
 }

@@ -6,3 +6,4 @@ xcuserdata/
 .swiftpm/
 Packages/
 scripts/.sparkle-public-key
+*.dmg

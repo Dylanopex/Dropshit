@@ -21,8 +21,10 @@ if [ -z "${SPARKLE_PUBLIC_KEY}" ]; then
   echo "      Sparkle generate_keys tool) into scripts/.sparkle-public-key."
 fi
 
-# Sparkle appcast feed — raw GitHub URL on main.
-SPARKLE_FEED_URL="https://raw.githubusercontent.com/iamsumanp/Dropshit/main/appcast.xml"
+# Sparkle appcast feed — leave empty for custom local builds so they don't
+# phone home to upstream. Set both SPARKLE_PUBLIC_KEY and SPARKLE_FEED_URL
+# when cutting your own signed release.
+SPARKLE_FEED_URL="${SPARKLE_FEED_URL:-}"
 
 APP_NAME="Dropshit"
 BIN_NAME="ShelfDemo"
@@ -30,8 +32,8 @@ BUNDLE_ID="com.boski.dropshit"
 # VERSION drives both CFBundleShortVersionString and CFBundleVersion so the
 # value Sparkle compares (sparkle:version vs CFBundleVersion) lines up with
 # the same dotted form we publish in appcast.xml.
-VERSION="${VERSION:-1.5.0}"
-MIN_OS="13.0"
+VERSION="${VERSION:-1.6.0}"
+MIN_OS="14.0"
 
 APP_DIR="dist/${APP_NAME}.app"
 DMG_ROOT="dist/dmgroot"
@@ -48,8 +50,9 @@ iconutil -c icns -o "Sources/${BIN_NAME}/Resources/AppIcon.icns" "${ICONSET_TMP}
 rm -rf "${ICONSET_TMP%/*}"
 
 echo "==> Building release binary"
-# Universal by default: the app supports macOS 13, which still runs on Intel.
-read -r -a ARCHS <<< "${ARCHS:-arm64 x86_64}"
+# Default to arm64 for fast local Apple Silicon builds; override with
+# ARCHS="arm64 x86_64" for a universal release build.
+read -r -a ARCHS <<< "${ARCHS:-arm64}"
 BUILD_FLAGS=(-c release)
 for arch in "${ARCHS[@]}"; do BUILD_FLAGS+=(--arch "${arch}"); done
 swift build "${BUILD_FLAGS[@]}"
@@ -65,8 +68,8 @@ chmod +x "${APP_DIR}/Contents/MacOS/${APP_NAME}"
 # this, dyld can't find Sparkle.framework at runtime and the app won't launch.
 install_name_tool -add_rpath @executable_path/../Frameworks "${APP_DIR}/Contents/MacOS/${APP_NAME}"
 
-if [ -d "Sources/${BIN_NAME}/Resources" ]; then
-  cp -R "Sources/${BIN_NAME}/Resources/." "${APP_DIR}/Contents/Resources/"
+if [ -f "Sources/${BIN_NAME}/Resources/AppIcon.icns" ]; then
+  cp "Sources/${BIN_NAME}/Resources/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
 fi
 
 # The app looks up its strings in SwiftPM's resource bundle at launch (see
@@ -119,9 +122,9 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Without a public key Sparkle can't verify downloads, so leave the updater
-# unconfigured; UpdateController checks for the key before starting it.
-if [ -n "${SPARKLE_PUBLIC_KEY}" ]; then
+# Without both a public key and a feed URL, leave the updater unconfigured;
+# UpdateController checks for SUPublicEDKey before starting Sparkle.
+if [ -n "${SPARKLE_PUBLIC_KEY}" ] && [ -n "${SPARKLE_FEED_URL}" ]; then
   plutil -insert SUFeedURL -string "${SPARKLE_FEED_URL}" "${APP_DIR}/Contents/Info.plist"
   plutil -insert SUPublicEDKey -string "${SPARKLE_PUBLIC_KEY}" "${APP_DIR}/Contents/Info.plist"
 fi

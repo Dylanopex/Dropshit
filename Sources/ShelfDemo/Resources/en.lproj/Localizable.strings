@@ -178,4 +178,12 @@
 "undo.clear-shelf" = "Undo Clear Shelf";
 "undo.move-to-trash" = "Undo Move to Trash";
 "undo.move-to-trash-count" = "Undo Move to Trash (%lld)";
+"Copy %lld Items" = "Copy %lld Items";
+"Move %lld Items to Trash" = "Move %lld Items to Trash";
+"Remove %lld Items from Shelf" = "Remove %lld Items from Shelf";
+"Batch Rename %lld Items…" = "Batch Rename %lld Items…";
+"Create PDF from %lld Images" = "Create PDF from %lld Images";
+"Open %lld Items" = "Open %lld Items";
+"Duplicate %lld Items" = "Duplicate %lld Items";
+"Keep Mac Awake (%@ left)" = "Keep Mac Awake (%@ left)";
 "settings.updates.unavailable" = "This build does not include automatic updates. Download new versions manually.";

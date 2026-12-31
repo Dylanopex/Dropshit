@@ -8,12 +8,17 @@ final class ShareCoordinator: NSObject, NSSharingServicePickerDelegate {
     private var activePicker: NSSharingServicePicker?
 
     func share(item: ShelfItem) {
+        share(items: [item])
+    }
+
+    func share(items: [ShelfItem]) {
         var shareItems: [Any] = []
-        if let url = item.fileURL, FileManager.default.fileExists(atPath: url.path) {
-            shareItems.append(url)
-        }
-        if let text = item.textContent, !text.isEmpty {
-            shareItems.append(text)
+        for item in items {
+            if let url = item.fileURL, FileManager.default.fileExists(atPath: url.path) {
+                shareItems.append(url)
+            } else if let text = item.textContent, !text.isEmpty {
+                shareItems.append(text)
+            }
         }
         guard !shareItems.isEmpty else { return }
 

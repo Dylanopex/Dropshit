@@ -28,14 +28,13 @@ enum ConversionMenu {
             imageTargets = []
         }
 
-        // Video case: every selected file is a readable video container.
+        // Video case: every selected file is a video container. Actual
+        // readability is validated asynchronously in VideoConverter so opening
+        // the context menu never blocks the main thread on disk/codec probing.
         let isAllVideo = utis.allSatisfy(ConversionTarget.isVideoSourceUTI)
-        let allReadable = isAllVideo && urls.allSatisfy { url in
-            AVAssetReadabilityCache.isReadable(url)
-        }
 
         var options: [ConversionTarget] = imageTargets
-        if isAllVideo, allReadable { options.append(.mp4) }
+        if isAllVideo { options.append(.mp4) }
 
         guard !options.isEmpty else { return nil }
 
@@ -57,22 +56,5 @@ enum ConversionMenu {
         if let values = try? url.resourceValues(forKeys: [.contentTypeKey]),
            let t = values.contentType { return t }
         return UTType(filenameExtension: url.pathExtension)
-    }
-}
-
-// AVURLAsset.isReadable is expensive (opens the file). Cache one lookup per
-// URL string for the lifetime of the menu — context menus rebuild on every
-// open so this cache is effectively per-open.
-import AVFoundation
-
-@MainActor
-private enum AVAssetReadabilityCache {
-    private static var cache: [String: Bool] = [:]
-    static func isReadable(_ url: URL) -> Bool {
-        let key = url.path
-        if let cached = cache[key] { return cached }
-        let result = AVURLAsset(url: url).isReadable
-        cache[key] = result
-        return result
     }
 }

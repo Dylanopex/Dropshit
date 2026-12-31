@@ -29,75 +29,137 @@ final class ShelfItemActions: NSObject {
         self.ocrService = ocrService
     }
 
+    private var selectedURLs: [URL] {
+        selectedItems.compactMap(\.fileURL).filter {
+            FileManager.default.fileExists(atPath: $0.path)
+        }
+    }
+
     @objc func openWith(_ sender: NSMenuItem) {
-        guard
-            let appURL = sender.representedObject as? URL,
-            let fileURL = item.fileURL
-        else { return }
+        guard let appURL = sender.representedObject as? URL else { return }
+        let urls = selectedURLs
+        guard !urls.isEmpty else { return }
         let config = NSWorkspace.OpenConfiguration()
-        NSWorkspace.shared.open([fileURL], withApplicationAt: appURL, configuration: config)
+        NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: config)
     }
 
     @objc func open() {
-        guard let fileURL = item.fileURL else { return }
-        NSWorkspace.shared.open(fileURL)
+        let urls = selectedURLs
+        guard !urls.isEmpty else { return }
+        for url in urls {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc func showInFinder() {
-        guard let url = item.fileURL else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+        let urls = selectedURLs
+        guard !urls.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
     @objc func quickLook() {
         guard let manager else { return }
-        let urls = manager.items(of: shelfID).compactMap { $0.fileURL }
-        let start = (item.fileURL.flatMap { urls.firstIndex(of: $0) }) ?? 0
-        QuickLookController.shared.show(startingAt: start)
+        if selectedItems.count > 1 {
+            let urls = Array(selectedURLs.reversed())
+            QuickLookController.shared.show(urls: urls, startingAt: 0)
+            return
+        }
+        // Match the expanded view's newest-first display order.
+        let urls = Array(manager.items(of: shelfID).reversed().compactMap(\.fileURL))
+        let start = item.fileURL.flatMap { urls.firstIndex(of: $0) } ?? 0
+        QuickLookController.shared.show(urls: urls, startingAt: start)
     }
 
     @objc func copyToPasteboard() {
+        let objects = selectedItems.compactMap(\.pasteboardWriter)
+        guard !objects.isEmpty else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
-        if let writer = item.pasteboardWriter { pb.writeObjects([writer]) }
+        pb.writeObjects(objects)
     }
 
     @objc func share() {
-        ShareCoordinator.shared.share(item: item)
+        ShareCoordinator.shared.share(items: selectedItems)
     }
 
     @objc func moveToTrash() {
-        guard let url = item.fileURL else {
-            // Text snippet (or any item missing a file) — just drop the row;
-            // record an undo snapshot so Cmd-Z can restore it without needing
-            // to round-trip through the Trash.
-            manager?.captureTrashUndo(items: [item], trashedURLs: [:], in: shelfID)
-            manager?.removeItem(id: item.id, from: shelfID)
+        let fm = FileManager.default
+        var urlToItem: [String: ShelfItem] = [:]
+        var urlsToRecycle: [URL] = []
+        var immediateItems: [ShelfItem] = []
+
+        for candidate in selectedItems {
+            if let url = candidate.fileURL, fm.fileExists(atPath: url.path) {
+                urlToItem[url.standardizedFileURL.path] = candidate
+                urlsToRecycle.append(url)
+            } else {
+                immediateItems.append(candidate)
+            }
+        }
+
+        if urlsToRecycle.isEmpty {
+            guard !immediateItems.isEmpty else { return }
+            manager?.captureTrashUndo(items: immediateItems, trashedURLs: [:], in: shelfID)
+            for candidate in immediateItems {
+                manager?.removeItem(id: candidate.id, from: shelfID)
+            }
             return
         }
-        let itemID = item.id
+
         let shelfRef = shelfID
-        let snapshotItem = item
-        NSWorkspace.shared.recycle([url]) { [weak self] trashed, error in
+        NSWorkspace.shared.recycle(urlsToRecycle) { [weak self] trashed, error in
             Task { @MainActor in
-                // Keep the row when the file couldn't be trashed.
                 guard !trashed.isEmpty else {
                     Self.showFailureAlert(error?.localizedDescription)
                     return
                 }
+                let trashedItems = trashed.keys.compactMap {
+                    urlToItem[$0.standardizedFileURL.path]
+                }
+                let allRemoved = immediateItems + trashedItems
                 self?.manager?.captureTrashUndo(
-                    items: [snapshotItem],
+                    items: allRemoved,
                     trashedURLs: trashed,
                     in: shelfRef
                 )
-                self?.manager?.removeItem(id: itemID, from: shelfRef)
+                for removed in allRemoved {
+                    self?.manager?.removeItem(id: removed.id, from: shelfRef)
+                }
             }
         }
     }
 
     @objc func rename() {
+        guard let manager else { return }
+        if selectedItems.count > 1 {
+            let renamable = selectedItems.compactMap { candidate -> (UUID, URL)? in
+                guard candidate.type != .text,
+                      let url = candidate.fileURL,
+                      FileManager.default.fileExists(atPath: url.path)
+                else { return nil }
+                return (candidate.id, url)
+            }
+            guard !renamable.isEmpty else { return }
+            guard let pattern = Self.promptBatchRename() else { return }
+            let plan = BatchRenamePlan.make(for: renamable, pattern: pattern)
+            let (renamedCount, failures) = manager.renameItems(plan, in: shelfID)
+            if !failures.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = renamedCount > 0
+                    ? String(format: L("alert.batch-renamed.title"), renamedCount, failures.count)
+                    : L("Batch Rename Failed")
+                alert.informativeText = failures
+                    .map { "• \($0.name) — \($0.error.localizedDescription)" }
+                    .joined(separator: "\n")
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: L("OK"))
+                alert.runModal()
+            }
+            return
+        }
+
         guard let url = item.fileURL,
-              FileManager.default.fileExists(atPath: url.path),
-              let manager else { return }
+              FileManager.default.fileExists(atPath: url.path) else { return }
         let current = url.lastPathComponent
         guard let newName = Self.promptRename(current: current),
               newName != current else { return }
@@ -107,6 +169,21 @@ final class ShelfItemActions: NSObject {
         } catch {
             Self.showRenameError(error)
         }
+    }
+
+    @MainActor
+    private static func promptBatchRename(defaultPattern: String = "File #") -> String? {
+        let alert = NSAlert()
+        alert.messageText = L("Batch Rename")
+        alert.informativeText = L("alert.batch-rename.body")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.stringValue = defaultPattern
+        alert.accessoryView = field
+        alert.addButton(withTitle: L("Rename"))
+        alert.addButton(withTitle: L("Cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed.replacingOccurrences(of: "/", with: ":")
     }
 
     @MainActor
@@ -150,33 +227,37 @@ final class ShelfItemActions: NSObject {
     }
 
     @objc func duplicateFile() {
-        guard let url = item.fileURL else { return }
-        let ext = url.pathExtension
-        let stem = url.deletingPathExtension().lastPathComponent + " copy"
-        var candidate = url.deletingLastPathComponent().appendingPathComponent(stem)
-        if !ext.isEmpty { candidate.appendPathExtension(ext) }
-        var final = candidate
-        var i = 2
-        while FileManager.default.fileExists(atPath: final.path) {
-            let name = stem + " \(i)"
-            var u = url.deletingLastPathComponent().appendingPathComponent(name)
-            if !ext.isEmpty { u.appendPathExtension(ext) }
-            final = u
-            i += 1
+        for url in selectedURLs {
+            let ext = url.pathExtension
+            let stem = url.deletingPathExtension().lastPathComponent + " copy"
+            var candidate = url.deletingLastPathComponent().appendingPathComponent(stem)
+            if !ext.isEmpty { candidate.appendPathExtension(ext) }
+            var final = candidate
+            var i = 2
+            while FileManager.default.fileExists(atPath: final.path) {
+                let name = stem + " \(i)"
+                var u = url.deletingLastPathComponent().appendingPathComponent(name)
+                if !ext.isEmpty { u.appendPathExtension(ext) }
+                final = u
+                i += 1
+            }
+            try? FileManager.default.copyItem(at: url, to: final)
         }
-        try? FileManager.default.copyItem(at: url, to: final)
     }
 
     @objc func removeFromShelf() {
-        manager?.removeItem(id: item.id, from: shelfID)
+        for candidate in selectedItems {
+            manager?.removeItem(id: candidate.id, from: shelfID)
+        }
     }
 
     // MARK: - Image actions
 
     @objc func resizeImage() {
-        guard let url = item.fileURL else { return }
+        let urls = selectedURLs
+        guard !urls.isEmpty else { return }
         guard let max = ImageActionPrompts.resizeMaxDimension() else { return }
-        runImageAction { ImageActions.resize(url: url, maxDimension: max) }
+        runBatchImageAction(urls: urls) { ImageActions.resize(url: $0, maxDimension: max) }
     }
 
     @objc func convertTo(_ sender: NSMenuItem) {
@@ -229,19 +310,48 @@ final class ShelfItemActions: NSObject {
     }
 
     @objc func compressImage() {
-        guard let url = item.fileURL else { return }
+        let urls = selectedURLs
+        guard !urls.isEmpty else { return }
         guard let quality = ImageActionPrompts.compressionQuality() else { return }
-        runImageAction { ImageActions.compress(url: url, quality: quality) }
+        runBatchImageAction(urls: urls) { ImageActions.compress(url: $0, quality: quality) }
     }
 
     @objc func removeMetadata() {
-        guard let url = item.fileURL else { return }
-        runImageAction { ImageActions.removeMetadata(url: url) }
+        let urls = selectedURLs
+        guard !urls.isEmpty else { return }
+        runBatchImageAction(urls: urls) { ImageActions.removeMetadata(url: $0) }
     }
 
     @objc func createPDF() {
-        guard let url = item.fileURL else { return }
-        runImageAction { ImageActions.createPDF(from: [url]) }
+        let urls = selectedURLs
+        guard !urls.isEmpty else { return }
+        runImageAction { ImageActions.createPDF(from: urls) }
+    }
+
+    private func runBatchImageAction(urls: [URL], _ work: @escaping (URL) -> URL?) {
+        let shelfRef = shelfID
+        let managerRef = manager
+        Task.detached {
+            var produced: [URL] = []
+            var hadFailure = false
+            for url in urls {
+                if let result = work(url) {
+                    produced.append(result)
+                } else {
+                    hadFailure = true
+                }
+            }
+            let finishedURLs = produced
+            let failed = hadFailure
+            await MainActor.run {
+                for url in finishedURLs {
+                    managerRef?.addFile(url: url, to: shelfRef)
+                }
+                if failed {
+                    Self.showFailureAlert()
+                }
+            }
+        }
     }
 
     private func runImageAction(_ work: @escaping () -> URL?) {
@@ -295,7 +405,9 @@ enum ShelfContextMenu {
             ocrService: ocrService
         )
         menu.actions = actions
-        let hasFile = item.fileURL != nil
+        let count = selectedItems.count
+        let hasFile = selectedItems.contains { $0.fileURL != nil }
+        let allImages = !selectedItems.isEmpty && selectedItems.allSatisfy { $0.type == .image }
 
         // Open With
         let openWithItem = NSMenuItem(title: L("Open With"), action: nil, keyEquivalent: "")
@@ -325,8 +437,9 @@ enum ShelfContextMenu {
         menu.addItem(ql)
 
         // Copy
+        let copyTitle = count > 1 ? String(format: L("Copy %lld Items"), count) : L("Copy")
         let copy = NSMenuItem(
-            title: L("Copy"),
+            title: copyTitle,
             action: #selector(ShelfItemActions.copyToPasteboard),
             keyEquivalent: "c"
         )
@@ -344,11 +457,13 @@ enum ShelfContextMenu {
 
         menu.addItem(.separator())
 
-        // Rename — only for items with a real file path. Text snippets and
-        // missing files don't get a rename row.
-        let canRename = (item.fileURL != nil) && (item.type != .text)
+        // Rename — single file rename or batch rename when multiple files are selected.
+        let canRename = selectedItems.contains { ($0.fileURL != nil) && ($0.type != .text) }
+        let renameTitle = count > 1
+            ? String(format: L("Batch Rename %lld Items…"), count)
+            : L("Rename…")
         let rename = NSMenuItem(
-            title: L("Rename…"),
+            title: renameTitle,
             action: #selector(ShelfItemActions.rename),
             keyEquivalent: ""
         )
@@ -359,8 +474,11 @@ enum ShelfContextMenu {
         menu.addItem(.separator())
 
         // Move to Trash
+        let trashTitle = count > 1
+            ? String(format: L("Move %lld Items to Trash"), count)
+            : L("Move to Trash")
         let trash = NSMenuItem(
-            title: L("Move to Trash"),
+            title: trashTitle,
             action: #selector(ShelfItemActions.moveToTrash),
             keyEquivalent: ""
         )
@@ -374,7 +492,7 @@ enum ShelfContextMenu {
         allActions.submenu = makeAllActionsMenu(
             actions: actions,
             hasFile: hasFile,
-            isImage: item.type == .image
+            isImage: allImages
         )
         menu.addItem(allActions)
 
@@ -472,6 +590,7 @@ enum ShelfContextMenu {
         )
 
         if isImage {
+            let count = actions.selectedItems.count
             menu.addItem(sectionHeader(L("Image Actions")))
 
             addItem(to: menu, title: L("Resize…"),
@@ -486,7 +605,10 @@ enum ShelfContextMenu {
                     selector: #selector(ShelfItemActions.removeMetadata),
                     symbol: "tag.slash",
                     target: actions)
-            addItem(to: menu, title: L("Create PDF"),
+            let pdfTitle = count > 1
+                ? String(format: L("Create PDF from %lld Images"), count)
+                : L("Create PDF")
+            addItem(to: menu, title: pdfTitle,
                     selector: #selector(ShelfItemActions.createPDF),
                     symbol: "doc.badge.plus",
                     target: actions)
@@ -495,8 +617,10 @@ enum ShelfContextMenu {
             menu.addItem(sectionHeader(L("General Actions")))
         }
 
+        let count = actions.selectedItems.count
+        let openTitle = count > 1 ? String(format: L("Open %lld Items"), count) : L("Open")
         let open = NSMenuItem(
-            title: L("Open"),
+            title: openTitle,
             action: #selector(ShelfItemActions.open),
             keyEquivalent: ""
         )
@@ -504,8 +628,9 @@ enum ShelfContextMenu {
         open.isEnabled = hasFile
         menu.addItem(open)
 
+        let dupTitle = count > 1 ? String(format: L("Duplicate %lld Items"), count) : L("Duplicate")
         let duplicate = NSMenuItem(
-            title: L("Duplicate"),
+            title: dupTitle,
             action: #selector(ShelfItemActions.duplicateFile),
             keyEquivalent: ""
         )
@@ -515,8 +640,11 @@ enum ShelfContextMenu {
 
         menu.addItem(.separator())
 
+        let removeTitle = count > 1
+            ? String(format: L("Remove %lld Items from Shelf"), count)
+            : L("Remove from Shelf")
         let remove = NSMenuItem(
-            title: L("Remove from Shelf"),
+            title: removeTitle,
             action: #selector(ShelfItemActions.removeFromShelf),
             keyEquivalent: ""
         )

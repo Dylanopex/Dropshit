@@ -8,12 +8,27 @@ final class QuickLookController: NSResponder, QLPreviewPanelDataSource, QLPrevie
     var urlsProvider: (() -> [URL])?
 
     private var currentURLs: [URL] = []
+    private var explicitURLs: [URL]?
     private var pendingStartIndex: Int?
 
     override init() { super.init() }
     required init?(coder: NSCoder) { nil }
 
     func show(startingAt index: Int? = nil) {
+        explicitURLs = nil
+        guard let panel = QLPreviewPanel.shared() else { return }
+        pendingStartIndex = index
+        if panel.isVisible {
+            reload(panel: panel, preferredStart: index)
+        } else {
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func show(urls: [URL], startingAt index: Int = 0) {
+        let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !existing.isEmpty else { return }
+        explicitURLs = existing
         guard let panel = QLPreviewPanel.shared() else { return }
         pendingStartIndex = index
         if panel.isVisible {
@@ -32,10 +47,13 @@ final class QuickLookController: NSResponder, QLPreviewPanelDataSource, QLPrevie
         }
     }
 
+    private func resolvedURLs() -> [URL] {
+        let source = explicitURLs ?? (urlsProvider?() ?? [])
+        return source.filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
     private func reload(panel: QLPreviewPanel, preferredStart: Int?) {
-        currentURLs = (urlsProvider?() ?? []).filter {
-            FileManager.default.fileExists(atPath: $0.path)
-        }
+        currentURLs = resolvedURLs()
         panel.reloadData()
         if !currentURLs.isEmpty {
             let target = preferredStart ?? panel.currentPreviewItemIndex
@@ -47,9 +65,7 @@ final class QuickLookController: NSResponder, QLPreviewPanelDataSource, QLPrevie
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 49 {
-            let urls = urlsProvider?() ?? []
-            let start = max(0, urls.count - 1)
-            toggle(startingAt: start)
+            toggle(startingAt: 0)
             return
         }
         super.keyDown(with: event)
@@ -62,9 +78,7 @@ final class QuickLookController: NSResponder, QLPreviewPanelDataSource, QLPrevie
     }
 
     override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        currentURLs = (urlsProvider?() ?? []).filter {
-            FileManager.default.fileExists(atPath: $0.path)
-        }
+        currentURLs = resolvedURLs()
         panel.delegate = self
         panel.dataSource = self
         if let start = pendingStartIndex, !currentURLs.isEmpty {
@@ -77,6 +91,7 @@ final class QuickLookController: NSResponder, QLPreviewPanelDataSource, QLPrevie
         panel.delegate = nil
         panel.dataSource = nil
         currentURLs = []
+        explicitURLs = nil
     }
 
     // MARK: - QLPreviewPanelDataSource

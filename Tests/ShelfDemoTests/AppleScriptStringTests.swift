@@ -1,9 +1,11 @@
-import XCTest
+import Foundation
+import Testing
 @testable import ShelfDemo
 
+@Suite("AppleScriptString Tests")
 @MainActor
-final class AppleScriptStringTests: XCTestCase {
-    func test_file_names_stay_data() {
+struct AppleScriptStringTests {
+    @Test func fileNamesStayData() {
         let names = [
             "plain.txt",
             #"quote".txt"#,
@@ -15,8 +17,8 @@ final class AppleScriptStringTests: XCTestCase {
             var error: NSDictionary?
             let result = NSAppleScript(source: "return \(AppleScriptString.literal(name))")?
                 .executeAndReturnError(&error)
-            XCTAssertNil(error, name)
-            XCTAssertEqual(result?.stringValue, name)
+            #expect(error == nil, Comment(rawValue: name))
+            #expect(result?.stringValue == name)
         }
     }
 }

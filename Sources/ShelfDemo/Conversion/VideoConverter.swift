@@ -1,20 +1,46 @@
-import Foundation
 import AVFoundation
+import Foundation
 
-/// AVFoundation-backed video conversion. Async; reports progress via the
-/// `progress` closure. Cancellation is cooperative: call `cancel()` on the
-/// returned `Handle` and the export session is invalidated.
+/// AVFoundation-backed video conversion using modern async asset loading and
+/// `AVAssetExportSession.export(to:as:)` (macOS 15+). Cancellation is
+/// cooperative: call `cancel()` on the returned `Handle`.
 enum VideoConverter {
-    final class Handle {
-        fileprivate let session: AVAssetExportSession
-        fileprivate let timer: DispatchSourceTimer
-        init(session: AVAssetExportSession, timer: DispatchSourceTimer) {
-            self.session = session
-            self.timer = timer
+    final class Handle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: Task<Void, Never>?
+        private weak var session: AVAssetExportSession?
+        private var cancelled = false
+
+        func attach(task: Task<Void, Never>) {
+            lock.lock()
+            let alreadyCancelled = cancelled
+            self.task = task
+            lock.unlock()
+            if alreadyCancelled { task.cancel() }
         }
+
+        func attach(session: AVAssetExportSession) {
+            lock.lock()
+            let alreadyCancelled = cancelled
+            self.session = session
+            lock.unlock()
+            if alreadyCancelled { session.cancelExport() }
+        }
+
         func cancel() {
-            timer.cancel()
-            session.cancelExport()
+            lock.lock()
+            cancelled = true
+            let t = task
+            let s = session
+            lock.unlock()
+            t?.cancel()
+            s?.cancelExport()
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
         }
     }
 
@@ -30,15 +56,45 @@ enum VideoConverter {
             return nil
         }
 
+        let handle = Handle()
+        let task = Task.detached(priority: .userInitiated) {
+            await runConversion(
+                source: source,
+                handle: handle,
+                progress: progress,
+                completion: completion
+            )
+        }
+        handle.attach(task: task)
+        return handle
+    }
+
+    // MARK: - Internals
+
+    private static func runConversion(
+        source: URL,
+        handle: Handle,
+        progress: @escaping (Double) -> Void,
+        completion: @escaping (Result<URL, ConversionError>) -> Void
+    ) async {
         let asset = AVURLAsset(url: source)
-        guard asset.isReadable else {
-            completion(.failure(.sourceUnreadable))
-            return nil
+
+        let readable: Bool
+        do {
+            readable = try await asset.load(.isReadable)
+        } catch {
+            readable = false
+        }
+        if handle.isCancelled || Task.isCancelled {
+            await MainActor.run { completion(.failure(.cancelled)) }
+            return
+        }
+        guard readable else {
+            await MainActor.run { completion(.failure(.sourceUnreadable)) }
+            return
         }
 
-        // Pass-through when source is already H.264/AAC (or audio-less); we
-        // detect this by inspecting tracks' format descriptions.
-        let preset = canPassthrough(asset: asset)
+        let preset = await canPassthrough(asset: asset)
             ? AVAssetExportPresetPassthrough
             : AVAssetExportPresetHighestQuality
 
@@ -46,8 +102,8 @@ enum VideoConverter {
         do {
             finalDest = try resolveDestination(for: source)
         } catch {
-            completion(.failure(.destinationUnwritable))
-            return nil
+            await MainActor.run { completion(.failure(.destinationUnwritable)) }
+            return
         }
 
         let tempURL = finalDest
@@ -56,32 +112,75 @@ enum VideoConverter {
             .appendingPathExtension("mp4")
 
         guard let export = AVAssetExportSession(asset: asset, presetName: preset) else {
-            completion(.failure(.encodingFailed(reason: "export session unavailable")))
-            return nil
+            await MainActor.run {
+                completion(.failure(.encodingFailed(reason: "export session unavailable")))
+            }
+            return
         }
-        export.outputURL = tempURL
-        export.outputFileType = .mp4
         export.shouldOptimizeForNetworkUse = true
+        handle.attach(session: export)
 
-        // Poll progress at ~10 Hz (AVAssetExportSession has no KVO-friendly
-        // progress prior to iOS 18 / macOS 15; polling is the documented path).
-        let queue = DispatchQueue(label: "shelfdemo.video.progress")
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
-        timer.setEventHandler { [weak export] in
-            guard let export else { return }
-            let p = Double(export.progress)
-            DispatchQueue.main.async { progress(p) }
-        }
-        timer.resume()
+        if #available(macOS 15.0, *) {
+            let progressTask = Task.detached {
+                for await state in export.states(updateInterval: 0.1) {
+                    if Task.isCancelled { break }
+                    if case .exporting(let p) = state {
+                        let fraction = p.fractionCompleted
+                        await MainActor.run { progress(fraction) }
+                    }
+                }
+            }
+            defer { progressTask.cancel() }
 
-        let handle = Handle(session: export, timer: timer)
+            do {
+                try await export.export(to: tempURL, as: .mp4)
+                if handle.isCancelled || Task.isCancelled {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    await MainActor.run { completion(.failure(.cancelled)) }
+                    return
+                }
+                try FileManager.default.moveItem(at: tempURL, to: finalDest)
+                await MainActor.run {
+                    progress(1.0)
+                    completion(.success(finalDest))
+                }
+            } catch is CancellationError {
+                try? FileManager.default.removeItem(at: tempURL)
+                await MainActor.run { completion(.failure(.cancelled)) }
+            } catch {
+                try? FileManager.default.removeItem(at: tempURL)
+                let isCancel = handle.isCancelled || Task.isCancelled
+                    || (error as NSError).code == NSUserCancelledError
+                if isCancel {
+                    await MainActor.run { completion(.failure(.cancelled)) }
+                } else {
+                    await MainActor.run {
+                        completion(.failure(.encodingFailed(reason: error.localizedDescription)))
+                    }
+                }
+            }
+        } else {
+            export.outputURL = tempURL
+            export.outputFileType = .mp4
 
-        export.exportAsynchronously {
-            timer.cancel()
-            DispatchQueue.main.async {
-                switch export.status {
-                case .completed:
+            let progressTask = Task.detached {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    if Task.isCancelled { break }
+                    let p = Double(export.progress)
+                    await MainActor.run { progress(p) }
+                }
+            }
+            defer { progressTask.cancel() }
+
+            await exportLegacy(export, handle: handle)
+
+            let status = export.status
+            let errorMessage = export.error?.localizedDescription ?? "unknown error"
+            let cancelled = handle.isCancelled
+            await MainActor.run {
+                switch status {
+                case .completed where !cancelled:
                     do {
                         try FileManager.default.moveItem(at: tempURL, to: finalDest)
                         progress(1.0)
@@ -90,41 +189,55 @@ enum VideoConverter {
                         try? FileManager.default.removeItem(at: tempURL)
                         completion(.failure(.destinationUnwritable))
                     }
-                case .cancelled:
+                case .cancelled, .completed:
                     try? FileManager.default.removeItem(at: tempURL)
                     completion(.failure(.cancelled))
                 case .failed:
                     try? FileManager.default.removeItem(at: tempURL)
-                    let reason = export.error?.localizedDescription ?? "unknown error"
-                    completion(.failure(.encodingFailed(reason: reason)))
+                    completion(.failure(.encodingFailed(reason: errorMessage)))
                 default:
                     try? FileManager.default.removeItem(at: tempURL)
                     completion(.failure(.encodingFailed(reason: "unexpected status")))
                 }
             }
         }
-        return handle
     }
 
-    // MARK: - Internals
+    @available(macOS, introduced: 13.0, deprecated: 15.0)
+    private static func exportLegacy(_ export: AVAssetExportSession, handle: Handle) async {
+        await withCheckedContinuation { continuation in
+            if handle.isCancelled {
+                export.cancelExport()
+                continuation.resume()
+                return
+            }
+            export.exportAsynchronously {
+                continuation.resume()
+            }
+        }
+    }
 
-    private static func canPassthrough(asset: AVAsset) -> Bool {
+    private static func canPassthrough(asset: AVAsset) async -> Bool {
         // Pass-through is safe when every video track is H.264 and every
         // audio track is AAC. (No tracks → also safe; just a remux.)
-        let videoTracks = asset.tracks(withMediaType: .video)
-        let audioTracks = asset.tracks(withMediaType: .audio)
-        let videoOK = videoTracks.allSatisfy { trackHasFormat($0, fourCC: "avc1") }
-        let audioOK = audioTracks.allSatisfy { trackHasFormat($0, fourCC: "mp4a") }
-        return videoOK && audioOK
+        guard let videoTracks = try? await asset.loadTracks(withMediaType: .video),
+              let audioTracks = try? await asset.loadTracks(withMediaType: .audio)
+        else { return false }
+        for track in videoTracks {
+            if !(await trackHasFormat(track, fourCC: "avc1")) { return false }
+        }
+        for track in audioTracks {
+            if !(await trackHasFormat(track, fourCC: "mp4a")) { return false }
+        }
+        return true
     }
 
-    private static func trackHasFormat(_ track: AVAssetTrack, fourCC: String) -> Bool {
-        guard let descs = track.formatDescriptions as? [CMFormatDescription] else {
+    private static func trackHasFormat(_ track: AVAssetTrack, fourCC: String) async -> Bool {
+        guard let descs = try? await track.load(.formatDescriptions) else {
             return false
         }
         return descs.allSatisfy { desc in
             let code = CMFormatDescriptionGetMediaSubType(desc)
-            // Convert the FourCC string to a UInt32.
             let bytes = Array(fourCC.utf8)
             guard bytes.count == 4 else { return false }
             let expected = (UInt32(bytes[0]) << 24)
@@ -143,7 +256,6 @@ enum VideoConverter {
             .appendingPathExtension("mp4")
         let candidate = UniqueDestination.url(preferred: preferred)
 
-        // Empirically probe writability (mirrors ImageConverter logic).
         let probe = candidate
             .deletingPathExtension()
             .appendingPathExtension("probe\(UUID().uuidString.prefix(6))")

@@ -97,7 +97,7 @@ private final class ShelfActionTargets: NSObject {
     }
 
     @objc func undo() {
-        manager.performUndo()
+        manager.performUndo(for: shelfID)
     }
 
     // MARK: - Identity
@@ -227,8 +227,17 @@ private final class ShelfActionTargets: NSObject {
 
         let mgr = manager
         let shelfRef = shelfID
-        NSWorkspace.shared.recycle(urls) { trashed, _ in
+        NSWorkspace.shared.recycle(urls) { trashed, error in
             Task { @MainActor in
+                guard !trashed.isEmpty else {
+                    let alert = NSAlert()
+                    alert.messageText = L("Action Failed")
+                    alert.informativeText = error?.localizedDescription ?? L("alert.action-failed.body")
+                    alert.alertStyle = .warning
+                    alert.addButton(withTitle: L("OK"))
+                    alert.runModal()
+                    return
+                }
                 let trashedItems = trashed.keys.compactMap {
                     urlToItem[$0.standardizedFileURL.path]
                 }
@@ -386,7 +395,7 @@ enum ShelfActionMenuBuilder {
         // user knows whether they're undoing a Clear or a Move-to-Trash. The
         // row stays in the menu when there's nothing to undo (disabled), so
         // discoverability isn't tied to recent activity.
-        let undoTitle = manager.undoSnapshot?.menuTitle ?? L("Undo")
+        let undoTitle = manager.undoSnapshot(for: shelfID)?.menuTitle ?? L("Undo")
         let undo = NSMenuItem(
             title: undoTitle,
             action: #selector(ShelfActionTargets.undo),
@@ -395,7 +404,7 @@ enum ShelfActionMenuBuilder {
         undo.keyEquivalentModifierMask = .command
         undo.target = targets
         undo.image = symbol("arrow.uturn.backward")
-        undo.isEnabled = manager.canUndo
+        undo.isEnabled = manager.canUndo(shelfID: shelfID)
         menu.addItem(undo)
 
         menu.addItem(makeItem(

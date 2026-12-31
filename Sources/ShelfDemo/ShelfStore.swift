@@ -39,9 +39,18 @@ final class ShelfStore {
             appropriateFor: nil,
             create: true
         )) ?? fm.temporaryDirectory
-        let dir = base.appendingPathComponent("ShelfDemo", isDirectory: true)
+        let dir = base.appendingPathComponent("Dropshit", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("shelf.json")
+        let storeURL = dir.appendingPathComponent("shelf.json")
+        // One-time migration from the legacy ShelfDemo store location.
+        let legacyURL = base
+            .appendingPathComponent("ShelfDemo", isDirectory: true)
+            .appendingPathComponent("shelf.json")
+        if !fm.fileExists(atPath: storeURL.path),
+           fm.fileExists(atPath: legacyURL.path) {
+            try? fm.copyItem(at: legacyURL, to: storeURL)
+        }
+        return storeURL
     }()
 
     private let storeURL: URL
@@ -131,6 +140,7 @@ final class ShelfStore {
                             ? ShelfItem.readImagePixelSize(url: url) : nil
                         let isPDF = url.pathExtension.lowercased() == "pdf"
                         let pageCount = isPDF ? ShelfItem.readPDFPageCount(url: url) : nil
+                        let fileBytes = isDir.boolValue ? nil : ShelfItem.readFileSize(url: url)
                         items.append(ShelfItem(
                             id: record.id,
                             type: type,
@@ -140,7 +150,8 @@ final class ShelfStore {
                             createdAt: record.createdAt,
                             pixelSize: pixelSize,
                             pageCount: pageCount,
-                            isDirectory: isDir.boolValue
+                            isDirectory: isDir.boolValue,
+                            cachedFileBytes: fileBytes
                         ))
                         if stale { anyStale = true }
                     }

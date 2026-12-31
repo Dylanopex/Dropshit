@@ -1,17 +1,19 @@
-import XCTest
+import Foundation
+import Testing
 @testable import ShelfDemo
 
-final class BatchRenamePlanTests: XCTestCase {
-    private var dir: URL!
+@Suite("BatchRenamePlan Tests")
+final class BatchRenamePlanTests {
+    private let dir: URL
 
-    override func setUpWithError() throws {
+    init() throws {
         dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("BatchRenamePlanTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
-    override func tearDownWithError() throws {
-        try FileManager.default.removeItem(at: dir)
+    deinit {
+        try? FileManager.default.removeItem(at: dir)
     }
 
     private func files(_ names: String...) throws -> [(id: UUID, url: URL)] {
@@ -29,38 +31,36 @@ final class BatchRenamePlanTests: XCTestCase {
             .map(\.target.lastPathComponent)
     }
 
-    func testNamesThatDifferOnlyInCaseCollideOnACaseInsensitiveVolume() throws {
-        XCTAssertEqual(names(try files("x.jpg", "y.JPG"), "Photo"), ["Photo.jpg", "Photo 2.JPG"])
+    @Test func namesThatDifferOnlyInCaseCollideOnCaseInsensitiveVolume() throws {
+        #expect(names(try files("x.jpg", "y.JPG"), "Photo") == ["Photo.jpg", "Photo 2.JPG"])
     }
 
-    func testNamesThatDifferOnlyInCaseAreKeptOnACaseSensitiveVolume() throws {
-        XCTAssertEqual(
-            names(try files("x.jpg", "y.JPG"), "Photo", caseSensitive: true),
-            ["Photo.jpg", "Photo.JPG"]
+    @Test func namesThatDifferOnlyInCaseAreKeptOnCaseSensitiveVolume() throws {
+        #expect(
+            names(try files("x.jpg", "y.JPG"), "Photo", caseSensitive: true)
+            == ["Photo.jpg", "Photo.JPG"]
         )
     }
 
-    func testAFileGivesUpANameAnEarlierFileTook() throws {
-        XCTAssertEqual(names(try files("x.jpg", "Photo.jpg"), "Photo"), ["Photo.jpg", "Photo 2.jpg"])
+    @Test func fileGivesUpNameAnEarlierFileTook() throws {
+        #expect(names(try files("x.jpg", "Photo.jpg"), "Photo") == ["Photo.jpg", "Photo 2.jpg"])
     }
 
-    func testAFileKeepsItsOwnNameAndCanChangeItsCase() throws {
-        XCTAssertEqual(names(try files("Photo.jpg"), "Photo"), [])
-        XCTAssertEqual(names(try files("photo.png"), "Photo"), ["Photo.png"])
+    @Test func fileKeepsOwnNameAndCanChangeCase() throws {
+        #expect(names(try files("Photo.jpg"), "Photo") == [])
+        #expect(names(try files("photo.png"), "Photo") == ["Photo.png"])
     }
 
-    func testAFileOutsideTheBatchKeepsItsName() throws {
+    @Test func fileOutsideBatchKeepsItsName() throws {
         _ = try files("Photo.jpg")
-        XCTAssertEqual(names(try files("x.jpg"), "Photo"), ["Photo 2.jpg"])
+        #expect(names(try files("x.jpg"), "Photo") == ["Photo 2.jpg"])
     }
 
-    func testNumbersFollowTheOrderOfTheFiles() throws {
-        XCTAssertEqual(names(try files("2.jpg", "1.jpg"), "#"), ["1.jpg", "2.jpg"])
+    @Test func numbersFollowOrderOfFiles() throws {
+        #expect(names(try files("2.jpg", "1.jpg"), "#") == ["1.jpg", "2.jpg"])
     }
 
-    /// End to end on this Mac's own volume: every file is renamed and none is lost.
-    @MainActor
-    func testEveryFileIsRenamed() throws {
+    @Test @MainActor func everyFileIsRenamed() throws {
         let store = dir.appendingPathExtension("json")
         defer { try? FileManager.default.removeItem(at: store) }
         let manager = ShelfManager(store: ShelfStore(storeURL: store))
@@ -74,9 +74,9 @@ final class BatchRenamePlanTests: XCTestCase {
             BatchRenamePlan.make(for: batch, pattern: "Photo"), in: shelfID
         )
 
-        XCTAssertEqual(result.failures.count, 0)
+        #expect(result.failures.count == 0)
         let contents = try FileManager.default.contentsOfDirectory(atPath: dir.path)
             .map { try String(contentsOf: dir.appendingPathComponent($0), encoding: .utf8) }
-        XCTAssertEqual(Set(contents), ["x.jpg", "y.JPG", "Photo.JPG"])
+        #expect(Set(contents) == ["x.jpg", "y.JPG", "Photo.JPG"])
     }
 }

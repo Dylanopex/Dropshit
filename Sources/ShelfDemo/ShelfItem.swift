@@ -27,6 +27,9 @@ struct ShelfItem: Identifiable, Equatable {
     /// content total. nil for files (which use `byteSize` directly) and for
     /// directories whose computation hasn't finished yet.
     let cachedFolderBytes: Int64?
+    /// Cached file size populated when the item is added or loaded from disk
+    /// so SwiftUI view rendering avoids synchronous stat calls on the main thread.
+    let cachedFileBytes: Int64?
 
     init(
         id: UUID = UUID(),
@@ -39,7 +42,8 @@ struct ShelfItem: Identifiable, Equatable {
         pixelSize: CGSize? = nil,
         pageCount: Int? = nil,
         isDirectory: Bool = false,
-        cachedFolderBytes: Int64? = nil
+        cachedFolderBytes: Int64? = nil,
+        cachedFileBytes: Int64? = nil
     ) {
         self.id = id
         self.type = type
@@ -52,6 +56,7 @@ struct ShelfItem: Identifiable, Equatable {
         self.pageCount = pageCount
         self.isDirectory = isDirectory
         self.cachedFolderBytes = cachedFolderBytes
+        self.cachedFileBytes = cachedFileBytes
     }
 
     var displayName: String {
@@ -122,8 +127,15 @@ struct ShelfItem: Identifiable, Equatable {
 
     var byteSize: Int64? {
         if isDirectory { return cachedFolderBytes }
+        if let cachedFileBytes { return cachedFileBytes }
         guard let url = fileURL,
               let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize else { return nil }
+        return Int64(size)
+    }
+
+    static func readFileSize(url: URL) -> Int64? {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
               let size = values.fileSize else { return nil }
         return Int64(size)
     }

@@ -135,6 +135,13 @@ private struct StackedDocumentPreview: View {
                                     provider: { items.compactMap { $0.fileURL } },
                                     onStart: onDragStart,
                                     onEnd: onDragEnd,
+                                    onDragCompleted: { operation in
+                                        if operation.contains(.move) {
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                                manager.pruneMissingFilesInBackground()
+                                            }
+                                        }
+                                    },
                                     menuBuilder: { [manager, shelfID] in
                                         // The collapsed stack represents the
                                         // whole shelf, not a single item — show
@@ -295,6 +302,36 @@ private struct ThumbnailView: View {
     }
 }
 
+/// Applies native Liquid Glass styling on macOS 26+ with a translucent
+/// fill + stroke fallback on earlier macOS versions.
+struct GlassChromeModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let hovering: Bool
+    var enabled: Bool = true
+    var fillOpacity: Double = 0.10
+    var hoverFillOpacity: Double = 0.20
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .glassEffect(
+                    .regular
+                        .tint(Color.white.opacity(hovering && enabled ? 0.14 : 0.06))
+                        .interactive(),
+                    in: shape
+                )
+        } else {
+            content
+                .background(
+                    shape.fill(Color.white.opacity(hovering && enabled ? hoverFillOpacity : fillOpacity))
+                )
+                .overlay(
+                    shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+                )
+        }
+    }
+}
+
 struct CircularIconButton: View {
     let systemName: String
     let action: () -> Void
@@ -311,18 +348,12 @@ struct CircularIconButton: View {
 
     var body: some View {
         Button(action: action) {
-            ZStack {
-                Circle()
-                    .fill(Color.white.opacity(hovering ? 0.20 : 0.10))
-                    .overlay(
-                        Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
-                    )
-                Image(systemName: systemName)
-                    .font(.system(size: iconSize, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.92))
-            }
-            .frame(width: size, height: size)
-            .scaleEffect(hovering ? 1.08 : 1.0)
+            Image(systemName: systemName)
+                .font(.system(size: iconSize, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.92))
+                .frame(width: size, height: size)
+                .modifier(GlassChromeModifier(shape: Circle(), hovering: hovering))
+                .scaleEffect(hovering ? 1.08 : 1.0)
         }
         .buttonStyle(.plain)
         .animation(.spring(response: 0.28, dampingFraction: 0.7), value: hovering)
@@ -350,14 +381,12 @@ private struct DocumentsPill: View {
             .foregroundStyle(Color.white.opacity(0.95))
             .frame(height: 26)
             .padding(.horizontal, 10)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(hovering ? 0.18 : 0.10))
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
-            )
+            .modifier(GlassChromeModifier(
+                shape: Capsule(style: .continuous),
+                hovering: hovering,
+                fillOpacity: 0.10,
+                hoverFillOpacity: 0.18
+            ))
             .scaleEffect(hovering ? 1.03 : 1.0)
         }
         .buttonStyle(.plain)

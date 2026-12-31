@@ -10,6 +10,7 @@ struct ShelfDragOverlay: NSViewRepresentable {
     let provider: () -> [URL]
     let onStart: () -> Void
     let onEnd: () -> Void
+    var onDragCompleted: ((NSDragOperation) -> Void)? = nil
     var menuBuilder: (() -> NSMenu?)? = nil
     var onClick: ((NSEvent.ModifierFlags) -> Void)? = nil
     var onDoubleClick: (() -> Void)? = nil
@@ -24,6 +25,7 @@ struct ShelfDragOverlay: NSViewRepresentable {
         view.provider = provider
         view.onStart = onStart
         view.onEnd = onEnd
+        view.onDragCompleted = onDragCompleted
         view.menuBuilder = menuBuilder
         view.onClick = onClick
         view.onDoubleClick = onDoubleClick
@@ -35,6 +37,7 @@ struct ShelfDragOverlay: NSViewRepresentable {
         nsView.provider = provider
         nsView.onStart = onStart
         nsView.onEnd = onEnd
+        nsView.onDragCompleted = onDragCompleted
         nsView.menuBuilder = menuBuilder
         nsView.onClick = onClick
         nsView.onDoubleClick = onDoubleClick
@@ -46,6 +49,7 @@ final class DragInitiatorView: NSView, NSDraggingSource, NSFilePromiseProviderDe
     var provider: (() -> [URL])?
     var onStart: (() -> Void)?
     var onEnd: (() -> Void)?
+    var onDragCompleted: ((NSDragOperation) -> Void)?
     var menuBuilder: (() -> NSMenu?)?
     var onClick: ((NSEvent.ModifierFlags) -> Void)?
     var onDoubleClick: (() -> Void)?
@@ -128,8 +132,11 @@ final class DragInitiatorView: NSView, NSDraggingSource, NSFilePromiseProviderDe
             width: cw,
             height: ch
         )
-        let dragImage = snapshotTile(rectInSelf: snapshotRect)
+        let baseDragImage = snapshotTile(rectInSelf: snapshotRect)
             ?? NSWorkspace.shared.icon(forFile: urls[0].path)
+        let badgedDragImage = urls.count > 1
+            ? Self.imageWithCountBadge(baseDragImage, count: urls.count)
+            : baseDragImage
 
         var draggingItems: [NSDraggingItem] = []
         for (index, url) in urls.enumerated() {
@@ -155,7 +162,7 @@ final class DragInitiatorView: NSView, NSDraggingSource, NSFilePromiseProviderDe
                 width: snapshotRect.width,
                 height: snapshotRect.height
             )
-            item.setDraggingFrame(frame, contents: dragImage)
+            item.setDraggingFrame(frame, contents: index == 0 ? badgedDragImage : baseDragImage)
             draggingItems.append(item)
         }
 
@@ -203,13 +210,64 @@ final class DragInitiatorView: NSView, NSDraggingSource, NSFilePromiseProviderDe
         return NSImage(cgImage: cgImage, size: rectInSelf.size)
     }
 
+    private static func imageWithCountBadge(_ base: NSImage, count: Int) -> NSImage {
+        let badgeDiameter: CGFloat = count >= 100 ? 26 : 22
+        let padding: CGFloat = 6
+        let outSize = NSSize(
+            width: base.size.width + padding,
+            height: base.size.height + padding
+        )
+        let img = NSImage(size: outSize, flipped: false) { rect in
+            base.draw(
+                in: NSRect(origin: .zero, size: base.size),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+            let badgeRect = NSRect(
+                x: rect.maxX - badgeDiameter,
+                y: rect.maxY - badgeDiameter,
+                width: badgeDiameter,
+                height: badgeDiameter
+            )
+            let shadow = NSShadow()
+            shadow.shadowBlurRadius = 4
+            shadow.shadowOffset = NSSize(width: 0, height: -1)
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
+            NSGraphicsContext.saveGraphicsState()
+            shadow.set()
+            let circle = NSBezierPath(ovalIn: badgeRect)
+            NSColor.controlAccentColor.setFill()
+            circle.fill()
+            NSGraphicsContext.restoreGraphicsState()
+
+            NSColor.white.withAlphaComponent(0.85).setStroke()
+            circle.lineWidth = 1.0
+            circle.stroke()
+
+            let label = "\(count)" as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11, weight: .bold),
+                .foregroundColor: NSColor.white,
+            ]
+            let measured = label.size(withAttributes: attrs)
+            let textOrigin = NSPoint(
+                x: badgeRect.midX - measured.width / 2,
+                y: badgeRect.midY - measured.height / 2
+            )
+            label.draw(at: textOrigin, withAttributes: attrs)
+            return true
+        }
+        return img
+    }
+
     // MARK: - NSDraggingSource
 
     func draggingSession(
         _ session: NSDraggingSession,
         sourceOperationMaskFor context: NSDraggingContext
     ) -> NSDragOperation {
-        .copy
+        [.copy, .move]
     }
 
     func draggingSession(
@@ -219,6 +277,7 @@ final class DragInitiatorView: NSView, NSDraggingSource, NSFilePromiseProviderDe
     ) {
         sessionActive = false
         onEnd?()
+        onDragCompleted?(operation)
     }
 
     // MARK: - NSFilePromiseProviderDelegate

@@ -1,97 +1,83 @@
-import XCTest
 import AppKit
 import ImageIO
+import Testing
 import UniformTypeIdentifiers
 @testable import ShelfDemo
 
-final class ImageConverterTests: XCTestCase {
-    var tempDir: URL!
+@Suite("ImageConverter Tests")
+final class ImageConverterTests {
+    private let tempDir: URL
 
-    override func setUpWithError() throws {
+    init() throws {
         tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ImageConvTests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(
-            at: tempDir, withIntermediateDirectories: true
-        )
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     }
 
-    override func tearDownWithError() throws {
+    deinit {
         try? FileManager.default.removeItem(at: tempDir)
     }
 
-    /// Writes a 10x10 solid-red PNG to `tempDir/<name>.png` and returns its URL.
     private func makeSyntheticPNG(named name: String) throws -> URL {
         let url = tempDir.appendingPathComponent("\(name).png")
         let cs = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
+        let ctx = try #require(CGContext(
             data: nil, width: 10, height: 10,
             bitsPerComponent: 8, bytesPerRow: 0,
             space: cs,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { throw NSError(domain: "test", code: -1) }
+        ))
         ctx.setFillColor(NSColor.red.cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: 10, height: 10))
-        guard let cg = ctx.makeImage() else { throw NSError(domain: "test", code: -2) }
-        guard let dest = CGImageDestinationCreateWithURL(
+        let cg = try #require(ctx.makeImage())
+        let dest = try #require(CGImageDestinationCreateWithURL(
             url as CFURL, UTType.png.identifier as CFString, 1, nil
-        ) else { throw NSError(domain: "test", code: -3) }
+        ))
         CGImageDestinationAddImage(dest, cg, nil)
-        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        #expect(CGImageDestinationFinalize(dest))
         return url
     }
 
-    func test_png_to_jpeg_writes_sibling_file() throws {
+    @Test func pngToJPEGWritesSiblingFile() throws {
         let src = try makeSyntheticPNG(named: "input")
         let result = try ImageConverter.convert(source: src, target: .jpeg)
-        XCTAssertEqual(result.lastPathComponent, "input.jpg")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: result.path))
-        // Verify the output is a real JPEG.
-        let outSrc = CGImageSourceCreateWithURL(result as CFURL, nil)
-        XCTAssertNotNil(outSrc)
-        let type = outSrc.flatMap { CGImageSourceGetType($0) } as String?
-        XCTAssertEqual(type, UTType.jpeg.identifier)
+        #expect(result.lastPathComponent == "input.jpg")
+        #expect(FileManager.default.fileExists(atPath: result.path))
+        let outSrc = try #require(CGImageSourceCreateWithURL(result as CFURL, nil))
+        let type = CGImageSourceGetType(outSrc) as String?
+        #expect(type == UTType.jpeg.identifier)
     }
 
-    func test_png_to_jpeg_collision_appends_suffix() throws {
+    @Test func pngToJPEGCollisionAppendsSuffix() throws {
         let src = try makeSyntheticPNG(named: "input")
-        // Pre-occupy "input.jpg".
         try Data().write(to: tempDir.appendingPathComponent("input.jpg"))
 
         let result = try ImageConverter.convert(source: src, target: .jpeg)
 
-        XCTAssertEqual(result.lastPathComponent, "input (1).jpg")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: result.path))
+        #expect(result.lastPathComponent == "input (1).jpg")
+        #expect(FileManager.default.fileExists(atPath: result.path))
     }
 
-    func test_throws_sourceMissing_when_file_absent() {
+    @Test func throwsSourceMissingWhenFileAbsent() {
         let bogus = tempDir.appendingPathComponent("nope.png")
-        XCTAssertThrowsError(
+        #expect(throws: ConversionError.sourceMissing) {
             try ImageConverter.convert(source: bogus, target: .jpeg)
-        ) { error in
-            XCTAssertEqual(error as? ConversionError, .sourceMissing)
         }
     }
 
-    func test_destination_falls_back_to_cache_when_dir_unwritable() throws {
+    @Test func destinationFallsBackToCacheWhenDirUnwritable() throws {
         let lockedDir = tempDir.appendingPathComponent("locked")
-        try FileManager.default.createDirectory(
-            at: lockedDir, withIntermediateDirectories: true
-        )
+        try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
         let src = lockedDir.appendingPathComponent("input.png")
         try FileManager.default.copyItem(at: makeSyntheticPNG(named: "real"), to: src)
-        // Read-only parent dir → the sibling write fails with EACCES.
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o555], ofItemAtPath: lockedDir.path
-        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: lockedDir.path)
         defer {
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o755], ofItemAtPath: lockedDir.path
-            )
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
         }
 
         let result = try ImageConverter.convert(source: src, target: .jpeg)
         defer { try? FileManager.default.removeItem(at: result) }
-        XCTAssertTrue(
+        #expect(
             result.path.contains("Caches/Dropshit/Converted"),
             "Expected fallback dir, got \(result.path)"
         )

@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 enum ShelfExpiry: Int, CaseIterable, Identifiable {
@@ -173,52 +174,60 @@ struct SettingsView: View {
     }
 }
 
-/// Writes a LaunchAgent plist to `~/Library/LaunchAgents/` so launchd will
-/// start Shelf at the next login. Works for both `.app` bundles (uses
-/// `/usr/bin/open -a` so the app activates with the right policy) and raw
-/// SwiftPM debug binaries (executes them directly). Toggling off just
-/// removes the plist — already-running processes keep running until the
-/// user logs out, which is fine because the user is editing settings inside
-/// that running process.
+/// Manages launch-at-login registration. Uses `SMAppService.mainApp` when
+/// running as a `.app` bundle (native macOS 13+ Login Items integration),
+/// falling back to a LaunchAgent plist in `~/Library/LaunchAgents/` for raw
+/// SwiftPM debug executables.
 enum LaunchAtLoginManager {
-    static let label = "com.shelf.ShelfDemo.LaunchAgent"
+    static let label = "com.boski.dropshit.LaunchAgent"
+    private static let legacyLabel = "com.shelf.ShelfDemo.LaunchAgent"
 
     static var plistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/\(label).plist")
     }
 
+    private static var legacyPlistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(legacyLabel).plist")
+    }
+
     static var isEnabled: Bool {
-        FileManager.default.fileExists(atPath: plistURL.path)
+        if isPackagedApp {
+            return SMAppService.mainApp.status == .enabled
+        }
+        return FileManager.default.fileExists(atPath: plistURL.path)
     }
 
     static func setEnabled(_ enable: Bool) throws {
+        // Clean up any legacy LaunchAgent plist written by older builds.
+        if FileManager.default.fileExists(atPath: legacyPlistURL.path) {
+            try? FileManager.default.removeItem(at: legacyPlistURL)
+        }
+
+        if isPackagedApp {
+            if enable {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            return
+        }
+
         if enable {
-            try install()
+            try installLaunchAgent()
         } else {
-            try uninstall()
+            try uninstallLaunchAgent()
         }
     }
 
-    private static func install() throws {
+    private static func installLaunchAgent() throws {
         let dir = plistURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: dir, withIntermediateDirectories: true
         )
 
-        let arguments: [String]
-        if let appURL = appBundleURL() {
-            // Activation through `open -a` — launchd execs the binary directly
-            // otherwise, which doesn't give a `.app` its expected activation
-            // policy and would cause a duplicate process.
-            arguments = ["/usr/bin/open", "-a", appURL.path]
-        } else {
-            // Dev / raw executable — launch it directly. Path is captured at
-            // toggle time, so if the user later moves the binary they need
-            // to re-toggle.
-            arguments = [Bundle.main.executablePath ?? CommandLine.arguments[0]]
-        }
-
+        let arguments = [Bundle.main.executablePath ?? CommandLine.arguments[0]]
         let plist: [String: Any] = [
             "Label": label,
             "ProgramArguments": arguments,
@@ -230,14 +239,13 @@ enum LaunchAtLoginManager {
         try data.write(to: plistURL, options: .atomic)
     }
 
-    private static func uninstall() throws {
+    private static func uninstallLaunchAgent() throws {
         if FileManager.default.fileExists(atPath: plistURL.path) {
             try FileManager.default.removeItem(at: plistURL)
         }
     }
 
-    private static func appBundleURL() -> URL? {
-        let path = Bundle.main.bundlePath
-        return path.hasSuffix(".app") ? URL(fileURLWithPath: path) : nil
+    private static var isPackagedApp: Bool {
+        Bundle.main.bundlePath.hasSuffix(".app")
     }
 }

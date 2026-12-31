@@ -1,43 +1,36 @@
-import XCTest
+import Foundation
+import Testing
 @testable import ShelfDemo
 
-final class UpdateControllerTests: XCTestCase {
+@Suite("UpdateController Tests", .serialized)
+@MainActor
+final class UpdateControllerTests {
     private let key = "SUEnableAutomaticChecks"
 
-    override func setUp() {
-        super.setUp()
+    init() {
         UserDefaults.standard.removeObject(forKey: key)
     }
 
-    override func tearDown() {
+    deinit {
         UserDefaults.standard.removeObject(forKey: key)
-        super.tearDown()
     }
 
-    @MainActor
-    func test_default_is_enabled_when_no_value_set() {
-        XCTAssertTrue(UpdateController.automaticallyChecksForUpdates)
+    @Test func defaultIsEnabledWhenNoValueSet() {
+        UserDefaults.standard.removeObject(forKey: key)
+        #expect(UpdateController.automaticallyChecksForUpdates)
     }
 
-    @MainActor
-    func test_setter_writes_userdefaults() {
+    @Test func setterWritesUserDefaults() {
         UpdateController.automaticallyChecksForUpdates = false
-        XCTAssertEqual(
-            UserDefaults.standard.object(forKey: key) as? Bool,
-            false
-        )
+        #expect(UserDefaults.standard.object(forKey: key) as? Bool == false)
         UpdateController.automaticallyChecksForUpdates = true
-        XCTAssertEqual(
-            UserDefaults.standard.object(forKey: key) as? Bool,
-            true
-        )
+        #expect(UserDefaults.standard.object(forKey: key) as? Bool == true)
     }
 
-    @MainActor
-    func test_getter_reflects_userdefaults() {
+    @Test func getterReflectsUserDefaults() {
         UserDefaults.standard.set(false, forKey: key)
-        XCTAssertFalse(UpdateController.automaticallyChecksForUpdates)
+        #expect(!UpdateController.automaticallyChecksForUpdates)
         UserDefaults.standard.set(true, forKey: key)
-        XCTAssertTrue(UpdateController.automaticallyChecksForUpdates)
+        #expect(UpdateController.automaticallyChecksForUpdates)
     }
 }

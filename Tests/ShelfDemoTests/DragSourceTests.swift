@@ -1,9 +1,11 @@
 import AppKit
-import XCTest
+import Foundation
+import Testing
 @testable import ShelfDemo
 
+@Suite("DragSource Tests")
 @MainActor
-final class DragSourceTests: XCTestCase {
+struct DragSourceTests {
     private func drop(_ source: URL, onto target: URL) -> Error? {
         let view = DragInitiatorView()
         let promise = NSFilePromiseProvider(fileType: "public.data", delegate: view)
@@ -13,18 +15,26 @@ final class DragSourceTests: XCTestCase {
         return result
     }
 
-    func test_dropping_a_file_on_itself_keeps_it() throws {
+    @Test func droppingFileOnItselfKeepsIt() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("drag-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: url) }
         try Data("keep".utf8).write(to: url)
-        XCTAssertNil(drop(url, onto: url))
-        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "keep")
+        #expect(drop(url, onto: url) == nil)
+        #expect(try String(contentsOf: url, encoding: .utf8) == "keep")
     }
 
-    func test_dropping_a_deleted_file_reports_an_error() {
+    @Test func droppingDeletedFileReportsError() {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("gone-\(UUID().uuidString)")
-        XCTAssertNotNil(drop(url, onto: url))
+        #expect(drop(url, onto: url) != nil)
+    }
+
+    @Test func sourceOperationMaskSupportsCopyAndMove() {
+        let view = DragInitiatorView()
+        let session = NSDraggingSession()
+        let mask = view.draggingSession(session, sourceOperationMaskFor: .outsideApplication)
+        #expect(mask.contains(.copy))
+        #expect(mask.contains(.move))
     }
 }

@@ -26,6 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let manager = ShelfManager()
     private let shakeDetector = ShakeDetector()
+    private let hotkeyManager = GlobalHotkeyManager()
+    private var keyShortcutMonitor: Any?
 
     // One panel per shelf.
     private var panels: [UUID: FloatingPanel<ShelfContainerView>] = [:]
@@ -82,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // a timed activation is in flight, used both for the auto-off timer and
     // to checkmark the right item under "Activate for".
     private var keepAwakeDuration: TimeInterval?
+    private var keepAwakeEndsAt: Date?
     private var keepAwakeTimer: Timer?
     private var dropTargetActive: Bool = false
 
@@ -206,11 +209,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         shakeDetector.onShake = { [weak self] in self?.handleShake() }
         shakeDetector.start()
 
+        hotkeyManager.onNewShelf = { [weak self] in self?.newShelfAction() }
+        hotkeyManager.onNewShelfFromClipboard = { [weak self] in self?.newShelfFromClipboardAction() }
+        hotkeyManager.start()
+
         QuickLookController.shared.urlsProvider = { [weak self] in
             self?.urlsForKeyPanel() ?? []
         }
 
-        installPasteShortcut()
+        installKeyboardShortcuts()
 
         shelvesCancellable = manager.$shelves
             .sink { [weak self] shelves in
@@ -272,16 +279,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             name: NSApplication.didBecomeActiveNotification,
             object: nil
         )
-        manager.pruneMissingFiles()
+        manager.pruneMissingFilesInBackground()
         missingFileSweepTimer = Timer.scheduledTimer(
             withTimeInterval: 2.0, repeats: true
         ) { [weak self] _ in
-            Task { @MainActor in self?.manager.pruneMissingFiles() }
+            Task { @MainActor in self?.manager.pruneMissingFilesInBackground() }
         }
     }
 
     @objc private func handleAppOrFocusChange() {
-        manager.pruneMissingFiles()
+        manager.pruneMissingFilesInBackground()
     }
 
     private func runShelfExpiryPrune() {
@@ -289,9 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard days > 0 else { return }
         let removed = manager.pruneShelves(olderThanDays: days)
         for shelfID in removed {
-            panels[shelfID]?.orderOut(nil)
-            panels.removeValue(forKey: shelfID)
-            ephemeralShelfIDs.remove(shelfID)
+            cleanupPanelState(for: shelfID)
         }
         if manager.shelves.isEmpty {
             _ = manager.createShelf()
@@ -302,7 +307,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let (shelfID, _) = panels.first(where: { $0.value.isKeyWindow })
                 ?? panels.first(where: { $0.value.isVisible })
         else { return [] }
-        return manager.items(of: shelfID).compactMap { $0.fileURL }
+        // Match the expanded view's newest-first order and prefer selected items.
+        let ordered = Array(manager.items(of: shelfID).reversed())
+        if let selected = manager.selectedItemIDs[shelfID], !selected.isEmpty {
+            let selectedURLs = ordered
+                .filter { selected.contains($0.id) }
+                .compactMap(\.fileURL)
+            if !selectedURLs.isEmpty { return selectedURLs }
+        }
+        return ordered.compactMap(\.fileURL)
     }
 
     // MARK: - Status menu
@@ -317,8 +330,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func rebuildStatusMenu(_ menu: NSMenu) {
         menu.removeAllItems()
 
+        let keepAwakeTitle: String
+        if isKeepAwake, let endsAt = keepAwakeEndsAt {
+            let remaining = max(0, endsAt.timeIntervalSinceNow)
+            keepAwakeTitle = String(
+                format: L("Keep Mac Awake (%@ left)"),
+                Self.formatRemaining(remaining)
+            )
+        } else {
+            keepAwakeTitle = L("Keep Mac Awake")
+        }
         let keepAwake = NSMenuItem(
-            title: L("Keep Mac Awake"),
+            title: keepAwakeTitle,
             action: #selector(toggleKeepAwakeAction),
             keyEquivalent: ""
         )
@@ -416,18 +439,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             keepAwakeDuration = duration
             if let duration {
+                keepAwakeEndsAt = Date().addingTimeInterval(duration)
                 keepAwakeTimer = Timer.scheduledTimer(
                     withTimeInterval: duration, repeats: false
                 ) { [weak self] _ in
                     Task { @MainActor in self?.setKeepAwake(false) }
                 }
+            } else {
+                keepAwakeEndsAt = nil
             }
         } else if isKeepAwake {
             IOPMAssertionRelease(keepAwakeAssertion)
             keepAwakeAssertion = 0
             keepAwakeDuration = nil
+            keepAwakeEndsAt = nil
             applyStatusIcon(awake: false)
         }
+    }
+
+    private static func formatRemaining(_ seconds: TimeInterval) -> String {
+        let totalMinutes = Int(ceil(seconds / 60))
+        if totalMinutes >= 60 {
+            let hours = totalMinutes / 60
+            let mins = totalMinutes % 60
+            return mins == 0 ? "\(hours)h" : "\(hours)h \(mins)m"
+        }
+        return "\(max(1, totalMinutes))m"
     }
 
     private func buildKeepAwakeDurationsMenu() -> NSMenu {
@@ -475,7 +512,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settingsWindow = window
         }
         // Accessory app: temporarily bring to front so the window receives focus.
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
@@ -623,10 +660,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // signal to keep that shelf around regardless of cleanup actions, and
         // matches the auto-expiry behavior (which also skips pinned shelves).
         for shelf in manager.shelves where !shelf.pinned {
-            panels[shelf.id]?.orderOut(nil)
-            panels.removeValue(forKey: shelf.id)
+            cleanupPanelState(for: shelf.id)
             manager.removeShelf(id: shelf.id)
-            ephemeralShelfIDs.remove(shelf.id)
         }
         if manager.shelves.isEmpty {
             _ = manager.createShelf()
@@ -664,10 +699,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 if self.manager.items(of: shelfID).count == self.itemCountOnShakeOpen,
                    let panel = self.panels[shelfID], panel.isVisible {
-                    panel.orderOut(nil)
+                    self.cleanupPanelState(for: shelfID)
                     self.manager.removeShelf(id: shelfID)
-                    self.panels.removeValue(forKey: shelfID)
-                    self.ephemeralShelfIDs.remove(shelfID)
                 }
                 self.pendingShelfID = nil
             }
@@ -693,8 +726,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Drop tracking for shelves that no longer exist.
         ephemeralShelfIDs.formIntersection(existingIDs)
+        expandedShelfIDs.formIntersection(existingIDs)
         dockedShelfIDs.formIntersection(existingIDs)
+        dockedFrames = dockedFrames.filter { existingIDs.contains($0.key) }
         preDockFrames = preDockFrames.filter { existingIDs.contains($0.key) }
+        if dockedShelfIDs.isEmpty { removeWindowMoveObserver() }
     }
 
     private func disarmShakeReleaseWatcher() {
@@ -706,10 +742,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Panel management
 
+    private func cleanupPanelState(for shelfID: UUID) {
+        panels[shelfID]?.orderOut(nil)
+        panels.removeValue(forKey: shelfID)
+        ephemeralShelfIDs.remove(shelfID)
+        expandedShelfIDs.remove(shelfID)
+        dockedShelfIDs.remove(shelfID)
+        dockedFrames.removeValue(forKey: shelfID)
+        preDockFrames.removeValue(forKey: shelfID)
+        if dockedShelfIDs.isEmpty { removeWindowMoveObserver() }
+    }
+
     private func openPanel(for shelfID: UUID, nearCursor: Bool) {
         // Drop any items whose files have disappeared since we last looked,
-        // so a freshly-opened panel never shows ghost entries.
-        manager.pruneMissingFiles()
+        // without blocking panel presentation.
+        manager.pruneMissingFilesInBackground()
 
         let panel: FloatingPanel<ShelfContainerView>
         if let existing = panels[shelfID] {
@@ -720,27 +767,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let expanded = expandedShelfIDs.contains(shelfID)
+        let docked = dockedShelfIDs.contains(shelfID)
+        panel.setResizable(expanded && !docked)
         let size = expanded ? expandedSize(for: shelfID) : collapsedSize
 
         if nearCursor {
             positionPanelNearCursor(panel, size: size)
-        } else if panel.frame.size == .zero || !panel.isVisible {
-            positionPanelBelowStatusItem(panel, size: size)
+            // Keep focus in the source app (e.g. Finder/browser) while a drag is active.
+            panel.orderFrontRegardless()
+        } else {
+            if panel.frame.size == .zero || !panel.isVisible {
+                positionPanelBelowStatusItem(panel, size: size)
+            }
+            panel.makeKeyAndOrderFront(nil)
+            NSApp.activate()
         }
-
-        panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func hidePanel(for shelfID: UUID) {
-        panels[shelfID]?.orderOut(nil)
         // Empty shelves are invisible in Recent Shelves, so dismissing them
         // would otherwise leave a zombie behind. Tear them down completely
         // when the user clicks X on an empty shelf.
         if manager.items(of: shelfID).isEmpty {
-            panels.removeValue(forKey: shelfID)
-            ephemeralShelfIDs.remove(shelfID)
+            cleanupPanelState(for: shelfID)
             manager.removeShelf(id: shelfID)
+        } else {
+            panels[shelfID]?.orderOut(nil)
         }
     }
 
@@ -764,6 +816,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setPanelExpanded(_ shelfID: UUID, expanded: Bool) {
         guard let panel = panels[shelfID] else { return }
         if expanded { expandedShelfIDs.insert(shelfID) } else { expandedShelfIDs.remove(shelfID) }
+        panel.setResizable(expanded && !dockedShelfIDs.contains(shelfID))
 
         let newSize = expanded ? expandedSize(for: shelfID) : collapsedSize
 
@@ -804,6 +857,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if docked {
             preDockFrames[shelfID] = panel.frame
             dockedShelfIDs.insert(shelfID)
+            panel.setResizable(false)
             installWindowMoveObserverIfNeeded()
 
             let currentFrame = panel.frame
@@ -825,6 +879,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             dockedShelfIDs.remove(shelfID)
             dockedFrames.removeValue(forKey: shelfID)
+            panel.setResizable(expandedShelfIDs.contains(shelfID))
             if dockedShelfIDs.isEmpty { removeWindowMoveObserver() }
             let restore: NSRect
             if let saved = preDockFrames.removeValue(forKey: shelfID) {
@@ -1017,6 +1072,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dockedFrames.removeValue(forKey: shelfID)
         preDockFrames.removeValue(forKey: shelfID)
         if dockedShelfIDs.isEmpty { removeWindowMoveObserver() }
+        panel.setResizable(expandedShelfIDs.contains(shelfID))
 
         let size = expandedShelfIDs.contains(shelfID) ? expandedSize(for: shelfID) : collapsedSize
         // Keep the current top-left roughly where the user let go.
@@ -1192,43 +1248,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Quit
 
     func applicationWillTerminate(_ notification: Notification) {
+        hotkeyManager.stop()
+        shakeDetector.stop()
+        disarmShakeReleaseWatcher()
+        if let monitor = keyShortcutMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyShortcutMonitor = nil
+        }
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+        setKeepAwake(false)
         conversionService.cancelAll()
         ocrService.cancelAll()
         manager.saveNow()
     }
 
-    // MARK: - Paste shortcut
+    // MARK: - Keyboard shortcuts
 
-    private func installPasteShortcut() {
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+    private func installKeyboardShortcuts() {
+        keyShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            guard let (shelfID, _) = self.panels.first(where: { $0.value.isKeyWindow }) else {
+            guard let (shelfID, panel) = self.panels.first(where: { $0.value.isKeyWindow }) else {
                 return event
             }
-            guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else {
+            if panel.firstResponder is NSTextView {
                 return event
             }
-            switch event.charactersIgnoringModifiers {
-            case "v":
-                let added = self.manager.addFromClipboard(to: shelfID)
-                return added > 0 ? nil : event
-            case "a":
-                // Forward to the expanded view via Combine; it owns the
-                // selection state and decides what "all" means in the
-                // current view (shelf root vs folder browse).
-                self.manager.selectAllRequested.send(shelfID)
-                return nil
-            case "c":
-                self.manager.copyRequested.send(shelfID)
-                return nil
-            case "z":
-                guard self.manager.canUndo else { return event }
-                self.manager.performUndo()
-                return nil
-            default:
-                return event
+            let mods = KeyboardShortcutMatcher.relevantModifiers(event.modifierFlags)
+            if mods == .command {
+                switch event.charactersIgnoringModifiers?.lowercased() {
+                case "v":
+                    let added = self.manager.addFromClipboard(to: shelfID)
+                    return added > 0 ? nil : event
+                case "a":
+                    self.manager.selectAllRequested.send(shelfID)
+                    return nil
+                case "c":
+                    self.manager.copyRequested.send(shelfID)
+                    return nil
+                case "z":
+                    guard self.manager.canUndo(shelfID: shelfID) else { return event }
+                    self.manager.performUndo(for: shelfID)
+                    return nil
+                case "w":
+                    self.hidePanel(for: shelfID)
+                    return nil
+                default:
+                    return event
+                }
+            } else if mods.isEmpty {
+                switch event.keyCode {
+                case 49: // Space
+                    guard !self.manager.items(of: shelfID).isEmpty else { return event }
+                    QuickLookController.shared.toggle(startingAt: 0)
+                    return nil
+                case 51, 117: // Delete / Forward Delete
+                    guard let sel = self.manager.selectedItemIDs[shelfID], !sel.isEmpty else {
+                        return event
+                    }
+                    self.manager.removeSelectionRequested.send(shelfID)
+                    return nil
+                case 53: // Escape
+                    self.manager.escapeRequested.send(shelfID)
+                    return nil
+                default:
+                    return event
+                }
             }
+            return event
         }
+    }
+}
+
+enum KeyboardShortcutMatcher {
+    /// Masks out Caps Lock, Numeric Pad, and Function flags so shortcuts like
+    /// Cmd+V/C/A/Z continue to fire when Caps Lock is active.
+    static func relevantModifiers(_ flags: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
+        flags.intersection([.command, .option, .control, .shift])
     }
 }
 
@@ -1236,7 +1334,7 @@ private struct ToastView: View {
     let message: String
 
     var body: some View {
-        HStack(spacing: 10) {
+        let content = HStack(spacing: 10) {
             Image(systemName: "exclamationmark.circle.fill")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.85))
@@ -1250,13 +1348,23 @@ private struct ToastView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(white: 0.16))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+
+        if #available(macOS 26.0, *) {
+            content
+                .glassEffect(
+                    .regular.tint(Color.black.opacity(0.45)),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
-        )
+        } else {
+            content
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color(white: 0.16))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                        )
+                )
+        }
     }
 }

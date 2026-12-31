@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 import Foundation
 import QuickLookThumbnailing
 import SwiftUI
@@ -41,6 +42,14 @@ final class ShelfManager: ObservableObject {
     // to collapse from its expanded state back to the pill view (e.g. on
     // an outside click when the close-on-outside-click setting is on).
     let collapseRequested = PassthroughSubject<UUID, Never>()
+    // Emits the key shelfID when Delete/Backspace is pressed in its panel.
+    let removeSelectionRequested = PassthroughSubject<UUID, Never>()
+    // Emits the key shelfID when Escape is pressed in its panel.
+    let escapeRequested = PassthroughSubject<UUID, Never>()
+
+    /// Mirrors the currently selected item IDs per shelf so Quick Look and
+    /// keyboard shortcuts know which items are selected.
+    var selectedItemIDs: [UUID: Set<UUID>] = [:]
 
     private final class CachedThumbnail: NSObject {
         let image: NSImage
@@ -135,6 +144,11 @@ final class ShelfManager: ObservableObject {
 
     func removeShelf(id: UUID) {
         shelves.removeAll { $0.id == id }
+        undoSnapshots.removeValue(forKey: id)
+        selectedItemIDs.removeValue(forKey: id)
+        if lastUndoShelfID == id {
+            lastUndoShelfID = undoSnapshots.keys.first
+        }
     }
 
     /// Sets a custom display name for a shelf. Pass nil/empty to clear.
@@ -217,8 +231,10 @@ final class ShelfManager: ObservableObject {
         guard let idx = index(of: shelfID) else { return }
         let removed = shelves[idx].items
         shelves[idx].items.removeAll()
+        selectedItemIDs.removeValue(forKey: shelfID)
         if !removed.isEmpty {
-            undoSnapshot = .clearShelf(shelfID: shelfID, items: removed)
+            undoSnapshots[shelfID] = .clearShelf(shelfID: shelfID, items: removed)
+            lastUndoShelfID = shelfID
         }
     }
 
@@ -246,25 +262,47 @@ final class ShelfManager: ObservableObject {
         }
     }
 
-    @Published private(set) var undoSnapshot: UndoableAction?
+    @Published private(set) var undoSnapshots: [UUID: UndoableAction] = [:]
+    private var lastUndoShelfID: UUID?
+
+    var undoSnapshot: UndoableAction? {
+        guard let lastUndoShelfID else { return nil }
+        return undoSnapshots[lastUndoShelfID]
+    }
 
     var canUndo: Bool { undoSnapshot != nil }
 
+    func undoSnapshot(for shelfID: UUID) -> UndoableAction? {
+        undoSnapshots[shelfID]
+    }
+
+    func canUndo(shelfID: UUID) -> Bool {
+        undoSnapshots[shelfID] != nil
+    }
+
     func captureTrashUndo(items: [ShelfItem], trashedURLs: [URL: URL], in shelfID: UUID) {
         guard !items.isEmpty else { return }
-        undoSnapshot = .moveToTrash(shelfID: shelfID, items: items, trashedURLs: trashedURLs)
+        undoSnapshots[shelfID] = .moveToTrash(shelfID: shelfID, items: items, trashedURLs: trashedURLs)
+        lastUndoShelfID = shelfID
     }
 
     func performUndo() {
-        guard let snapshot = undoSnapshot else { return }
-        undoSnapshot = nil
+        guard let target = lastUndoShelfID else { return }
+        performUndo(for: target)
+    }
+
+    func performUndo(for shelfID: UUID) {
+        guard let snapshot = undoSnapshots.removeValue(forKey: shelfID) else { return }
+        if lastUndoShelfID == shelfID {
+            lastUndoShelfID = undoSnapshots.keys.first
+        }
         switch snapshot {
-        case .clearShelf(let shelfID, let items):
-            guard let idx = index(of: shelfID) else { return }
+        case .clearShelf(let targetShelfID, let items):
+            guard let idx = index(of: targetShelfID) else { return }
             withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
                 shelves[idx].items.append(contentsOf: items)
             }
-        case .moveToTrash(let shelfID, let items, let trashedURLs):
+        case .moveToTrash(let targetShelfID, let items, let trashedURLs):
             // Move trashed files back to their original location before
             // re-adding the rows; an item whose backing file failed to
             // restore is dropped silently rather than left as a broken row.
@@ -274,7 +312,7 @@ final class ShelfManager: ObservableObject {
                 if fm.fileExists(atPath: originalURL.path) { continue }
                 try? fm.moveItem(at: trashedURL, to: originalURL)
             }
-            guard let idx = index(of: shelfID) else { return }
+            guard let idx = index(of: targetShelfID) else { return }
             let restored = items.filter { item in
                 guard item.type != .text, let url = item.fileURL else { return true }
                 return fm.fileExists(atPath: url.path)
@@ -282,6 +320,52 @@ final class ShelfManager: ObservableObject {
             restored.forEach { $0.restoreBackingFile() }
             withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
                 shelves[idx].items.append(contentsOf: restored)
+            }
+        }
+    }
+
+    /// Background variant used by the periodic sweep timer so `fileExists`
+    /// checks on slow/network/iCloud volumes never stall the main thread.
+    func pruneMissingFilesInBackground() {
+        let probes: [(shelfID: UUID, itemID: UUID, url: URL, isText: Bool)] = shelves.flatMap { shelf in
+            shelf.items.compactMap { item in
+                guard let url = item.fileURL else { return nil }
+                return (shelf.id, item.id, url, item.type == .text)
+            }
+        }
+        guard !probes.isEmpty else { return }
+
+        Task.detached(priority: .utility) { [weak self] in
+            let fm = FileManager.default
+            var missingFiles: [UUID: Set<UUID>] = [:]
+            var missingTexts: [UUID: Set<UUID>] = [:]
+            for probe in probes {
+                guard !fm.fileExists(atPath: probe.url.path) else { continue }
+                if probe.isText {
+                    missingTexts[probe.shelfID, default: []].insert(probe.itemID)
+                } else {
+                    missingFiles[probe.shelfID, default: []].insert(probe.itemID)
+                }
+            }
+            let missingFilesSnapshot = missingFiles
+            let missingTextsSnapshot = missingTexts
+            guard !missingFilesSnapshot.isEmpty || !missingTextsSnapshot.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                for (shelfID, ids) in missingTextsSnapshot {
+                    guard let sIdx = self.index(of: shelfID) else { continue }
+                    for item in self.shelves[sIdx].items where ids.contains(item.id) {
+                        item.restoreBackingFile()
+                    }
+                }
+                for (shelfID, ids) in missingFilesSnapshot {
+                    guard let sIdx = self.index(of: shelfID) else { continue }
+                    let before = self.shelves[sIdx].items.count
+                    self.shelves[sIdx].items.removeAll { ids.contains($0.id) }
+                    if self.shelves[sIdx].items.count != before {
+                        self.selectedItemIDs[shelfID]?.subtract(ids)
+                    }
+                }
             }
         }
     }
@@ -377,7 +461,8 @@ final class ShelfManager: ObservableObject {
             pixelSize: old.pixelSize,
             pageCount: old.pageCount,
             isDirectory: old.isDirectory,
-            cachedFolderBytes: old.cachedFolderBytes
+            cachedFolderBytes: old.cachedFolderBytes,
+            cachedFileBytes: old.cachedFileBytes
         )
     }
 
@@ -472,13 +557,15 @@ final class ShelfManager: ObservableObject {
         let pixelSize = isImage ? ShelfItem.readImagePixelSize(url: url) : nil
         let pageCount = (!isDirectory && (contentType?.conforms(to: .pdf) ?? false))
             ? ShelfItem.readPDFPageCount(url: url) : nil
+        let fileBytes = isDirectory ? nil : ShelfItem.readFileSize(url: url)
         let item = ShelfItem(
             type: type,
             fileURL: url,
             thumbnail: placeholder,
             pixelSize: pixelSize,
             pageCount: pageCount,
-            isDirectory: isDirectory
+            isDirectory: isDirectory,
+            cachedFileBytes: fileBytes
         )
         addItem(item, to: shelfID)
         if isDirectory {
@@ -523,7 +610,8 @@ final class ShelfManager: ObservableObject {
             pixelSize: old.pixelSize,
             pageCount: old.pageCount,
             isDirectory: old.isDirectory,
-            cachedFolderBytes: bytes
+            cachedFolderBytes: bytes,
+            cachedFileBytes: old.cachedFileBytes
         )
     }
 
@@ -570,8 +658,9 @@ final class ShelfManager: ObservableObject {
         ) as? [URL]) ?? []
         if !fileURLs.isEmpty {
             for url in fileURLs {
-                addFile(url: url, to: shelfID)
-                added += 1
+                if addFile(url: url, to: shelfID) != nil {
+                    added += 1
+                }
             }
             return added
         }
@@ -584,12 +673,18 @@ final class ShelfManager: ObservableObject {
                     let bitmap = NSBitmapImageRep(data: tiff),
                     let png = bitmap.representation(using: .png, properties: [:])
                 else { continue }
+                let hash = SHA256.hash(data: png)
+                    .map { String(format: "%02x", $0) }
+                    .joined().prefix(16)
                 let url = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("Shelf-\(UUID().uuidString).png")
+                    .appendingPathComponent("Shelf-\(hash).png")
                 do {
-                    try png.write(to: url)
-                    addFile(url: url, to: shelfID)
-                    added += 1
+                    if !FileManager.default.fileExists(atPath: url.path) {
+                        try png.write(to: url)
+                    }
+                    if addFile(url: url, to: shelfID) != nil {
+                        added += 1
+                    }
                 } catch {
                     NSLog("Shelf: failed to save clipboard image: \(error)")
                 }
@@ -599,8 +694,9 @@ final class ShelfManager: ObservableObject {
 
         if let text = pb.string(forType: .string),
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            addText(text, to: shelfID)
-            added += 1
+            if addText(text, to: shelfID) != nil {
+                added += 1
+            }
         }
 
         return added
@@ -623,7 +719,8 @@ final class ShelfManager: ObservableObject {
                     pixelSize: old.pixelSize,
                     pageCount: old.pageCount,
                     isDirectory: old.isDirectory,
-                    cachedFolderBytes: old.cachedFolderBytes
+                    cachedFolderBytes: old.cachedFolderBytes,
+                    cachedFileBytes: old.cachedFileBytes
                 )
                 // Crossfade the skeleton/icon → real preview swap so it
                 // doesn't read as a hard pop.
